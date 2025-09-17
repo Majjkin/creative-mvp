@@ -1,0 +1,175 @@
+import os
+from datetime import datetime, timedelta
+from typing import List, Optional, Literal, Dict, Any
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+from ..nlp.scene_schema import Scene
+from ..nlp.prompt_builder import build_prompts
+app = FastAPI(title="Creative Trends MVP (Local Demo)")
+Category = Literal["fashion","home","beauty"]
+class FeedItem(BaseModel):
+    id: str; category: Category; media_type: Literal["image","video"]; media_url: str; post_url: str
+    title: str; short_desc: str; visual_elements: List[str]; views: int; likes: int; comments: int; posted_at: str; source_channel: str
+CHANNELS={"fashion":["burimovasasha","rogov24","zarina_brand","limeofficial","ekonika"],
+         "home":["casacozy","homiesapiens","home_where","objectdesigner"],
+         "beauty":["goldapple_ru","glamguruu","marietells","sofikshenzdes","writeforfriends"]}
+def _mk_item(cat,ch,i,views)->FeedItem:
+    return FeedItem(id=f"{cat}_{ch}_{i}", category=cat, media_type="image",
+        media_url=f"https://picsum.photos/seed/{cat}-{ch}-{i}/640/854",
+        post_url=f"https://t.me/{ch}/{100+i}", title=f"{cat.title()} pick {i}",
+        short_desc="Trending creative from Telegram", visual_elements=["clean backdrop","soft daylight","3/4 view"],
+        views=views, likes=int(views*0.05), comments=int(views*0.01),
+        posted_at=(datetime.utcnow()-timedelta(hours=i)).isoformat()+"Z", source_channel=ch)
+DEMO_FEED=[]
+for cat,chs in CHANNELS.items():
+    for ch in chs:
+        for i in range(1,5):
+            DEMO_FEED.append(_mk_item(cat,ch,i,12000-i*500))
+def _default_scene(cat: Category)->Scene:
+    base={"product":{"class":"{{product.class}}","attributes":{"color":"{{product.color}}","material":"{{material}}","brand_logo_present":False}},
+          "effects":{"aggressiveness":1,"grain":"none","retouch":"subtle"},
+          "output":{"aspect_ratio":"3:4","resolution":"1536x2048","seed":12345},
+          "safety":{"no_celebs":True,"no_logos":True,"brand_logo_visibility":"do_not_cover_if_present","nsfw":"block"}}
+    if cat=="fashion":
+        return Scene(category=cat, setting={"mood":"urban ease","environment":"clean street/studio","palette":["beige","gray","white"],"time_of_day":"daylight"},
+                     composition={"framing":"mid_shot","angle":"3/4","negative_space":"top 20%","rule_of_thirds":True,"text_safe_zones":["top"]},
+                     camera={"focal_style":"product crisp","lighting":"soft daylight","depth_of_field":"shallow"}, **base)
+    if cat=="beauty":
+        return Scene(category=cat, setting={"mood":"clean editorial","environment":"satin gradient","palette":["pastels"],"time_of_day":"studio"},
+                     composition={"framing":"still_life","angle":"top/45°","negative_space":"edges","rule_of_thirds":True,"text_safe_zones":["bottom"]},
+                     camera={"focal_style":"macro","lighting":"softbox","depth_of_field":"shallow"}, **base)
+    return Scene(category=cat, setting={"mood":"cozy","environment":"scandi living corner","palette":["warm neutrals"],"time_of_day":"day"},
+                 composition={"framing":"still_life","angle":"eye-level","negative_space":"right 20%","rule_of_thirds":True,"text_safe_zones":["top-right"]},
+                 camera={"focal_style":"product crisp","lighting":"natural side light","depth_of_field":"shallow"}, **base)
+@app.get("/feed")
+def get_feed(category: Category, min_views:int=10000, date:Optional[str]=None, page:int=1):
+    items=[x for x in DEMO_FEED if x.category==category and x.views>=min_views]; lowered=False
+    if len(items)<12 and min_views>8000:
+        lowered=True; items=[x for x in DEMO_FEED if x.category==category and x.views>=8000]
+    items.sort(key=lambda x:(-x.views, -(x.likes+x.comments)/max(1,x.views)))
+    page_size=12; start=(page-1)*page_size; result=items[start:start+page_size]
+    return {"items":result,"lowered_threshold":lowered,"total":len(items)}
+class PromptReq(BaseModel): feed_item_id: str
+@app.post("/prompts/generate")
+def gen_prompts(req: PromptReq):
+    item=next((x for x in DEMO_FEED if x.id==req.feed_item_id), None)
+    if not item: raise HTTPException(404,"feed_item not found")
+    scene=_default_scene(item.category); scene.product["class"]="{{product.class}}"
+    scene.product["attributes"]["color"]="{{product.color}}"; scene.product["attributes"]["material"]="{{material}}"
+    prompt_ready, prompt_template, negative=build_prompts(scene)
+    return {"prompt_ready":prompt_ready,"prompt_template":prompt_template,"negative_prompt":negative,"scene_json":scene.model_dump()}
+@app.post("/creative/generate")
+async def creative_generate(image_file: UploadFile|None=File(None), prompt: str|None=Form(None)):
+    if os.getenv("DEMO_MODE","1")=="1":
+        return {"variants":[{"url":"https://picsum.photos/seed/variant1/768/1024"},
+                            {"url":"https://picsum.photos/seed/variant2/768/1024"},
+                            {"url":"https://picsum.photos/seed/variant3/768/1024"}], "seed":12345,"provider":"demo"}
+    try:
+        import fal_client, tempfile
+        img_urls=[]; 
+        if image_file:
+            with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                tmp.write(await image_file.read()); tmp.flush(); img_urls.append(fal_client.upload_file(tmp.name))
+        res=fal_client.subscribe("fal-ai/nano-banana/edit",
+            arguments={"prompt": prompt or "clean product on backdrop —ar 3:4","image_urls": img_urls,"num_images":3,"output_format":"jpeg"}, with_logs=False)
+        return {"variants":[{"url":x["url"]} for x in res.get("images",[])], "seed":12345,"provider":"fal-ai"}
+    except Exception as e:
+        raise HTTPException(500, f"generation failed: {e}")
+@app.get("/", response_class=HTMLResponse)
+@app.get("/", response_class=HTMLResponse)
+def ui():
+    return """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"/>
+<title>Creative Trends Demo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial; margin:20px;}
+.grid{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px;}
+.card{border:1px solid #e5e7eb; border-radius:8px; overflow:hidden;}
+.btn{padding:6px 10px; border-radius:6px; border:1px solid #111827; background:#111827; color:#fff; cursor:pointer}
+.btn.out{background:#fff; color:#111827}
+.input{padding:6px 8px; border:1px solid #d1d5db; border-radius:6px}
+textarea{width:100%; height:100px}
+.small{font-size:12px; color:#6b7280}
+.banner{background:#fffbeb; border:1px solid #fef3c7; color:#92400e; padding:8px; border-radius:8px; margin:10px 0}
+</style></head>
+<body>
+<h2>Привет! Выбери категорию</h2>
+<div>
+  <select id="cat" class="input">
+    <option value="home">home</option>
+    <option value="fashion">fashion</option>
+    <option value="beauty">beauty</option>
+  </select>
+  <button class="btn" onclick="loadFeed()">Загрузить</button>
+  <a href="/docs" class="btn out">Swagger</a>
+</div>
+<div id="banner" class="banner" style="display:none">Порог снижен до 8k для полноты</div>
+<div id="feed" class="grid"></div>
+
+<h3 style="margin-top:24px">Генерация</h3>
+<div>
+  <label class="small">Prompt</label>
+  <textarea id="prompt"></textarea>
+  <label class="small">Template</label>
+  <textarea id="template"></textarea>
+  <label class="small">Negative</label>
+  <textarea id="negative"></textarea>
+  <input type="file" id="file" accept="image/*" class="input"/>
+  <button class="btn" onclick="generate()">Сгенерировать</button>
+</div>
+<div id="variants" class="grid" style="margin-top:12px"></div>
+
+<script>
+async function loadFeed(){
+  const cat = document.getElementById('cat').value;
+  const r = await fetch(`/feed?category=${cat}&min_views=10000&page=1`);
+  const d = await r.json();
+  document.getElementById('banner').style.display = d.lowered_threshold ? 'block':'none';
+  const root = document.getElementById('feed'); root.innerHTML='';
+  d.items.forEach(it=>{
+    const el = document.createElement('div'); el.className='card';
+    el.innerHTML = `
+      <img src="${it.media_url}" style="width:100%;aspect-ratio:3/4;object-fit:cover"/>
+      <div style="padding:8px">
+        <div style="font-weight:600">${it.title}</div>
+        <div class="small">${it.short_desc}</div>
+        <div class="small">${it.visual_elements.join(" • ")}</div>
+        <div class="small">👁 ${it.views} ❤️ ${it.likes} 💬 ${it.comments}</div>
+        <div style="margin-top:8px; display:flex; gap:6px">
+          <button class="btn" onclick="genPrompts('${it.id}')">Сгенерировать промпт</button>
+          <a class="btn out" target="_blank" href="${it.post_url}">Открыть пост</a>
+        </div>
+      </div>`;
+    root.appendChild(el);
+  });
+}
+async function genPrompts(id){
+  const r = await fetch('/prompts/generate',{method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({feed_item_id:id})});
+  const d = await r.json();
+  document.getElementById('prompt').value = d.prompt_ready || '';
+  document.getElementById('template').value = d.prompt_template || '';
+  document.getElementById('negative').value = d.negative_prompt || '';
+  window.scrollTo({top:document.body.scrollHeight, behavior:'smooth'});
+}
+async function generate(){
+  const fd = new FormData();
+  const f = document.getElementById('file').files[0];
+  if(f) fd.append('image_file', f);
+  const p = document.getElementById('prompt').value;
+  if(p) fd.append('prompt', p);
+  const r = await fetch('/creative/generate',{method:'POST', body:fd});
+  const d = await r.json();
+  const root = document.getElementById('variants'); root.innerHTML='';
+  (d.variants||[]).forEach(v=>{
+    const el = document.createElement('div'); el.className='card';
+    el.innerHTML = `<img src="${v.url}" style="width:100%;aspect-ratio:3/4;object-fit:cover"/>`;
+    root.appendChild(el);
+  });
+}
+loadFeed();
+</script>
+</body></html>
+"""def ui():
+    return "<h2>Запущено. Открой /docs или вызови /feed?category=home</h2>"
